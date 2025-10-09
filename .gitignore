@@ -55,3 +55,6 @@ iot-backend/lab2gialapthietbi/*.pyc
 !web-iot/
 web-iot/dist/
 web-iot/build/
+
+# Ignore all web-iot node modules
+web-iot/node_modules/
