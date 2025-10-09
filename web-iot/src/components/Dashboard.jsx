@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import SensorCard from "./SensorCard";
 import WaterLevelGauge from "./WaterLevelGauge";
 import HistoryChart from "./HistoryChart";
 import ControlButtons from "./ControlButtons";
 import Toast from "./Toast";
-import AlertsPanel from "./AlertsPanel";
 import SettingsModal from "./SettingsModal";
+import SockJS from "sockjs-client/dist/sockjs.min.js";
+import { Client } from "@stomp/stompjs";
+import AlertsPanel from "./AlertsPanel";
 
 const initial = {
   waterLevel: 65,
@@ -37,9 +39,13 @@ export default function Dashboard() {
     };
   });
 
+  const stompClientRef = useRef(null);
+  const [connected, setConnected] = useState(false);
+  const mockIntervalRef = useRef(null);
+
   useEffect(() => {
-    // Mock live updates every 2s
-    const id = setInterval(() => {
+    // Start mock interval initially. If websocket connects, we'll clear it.
+    mockIntervalRef.current = setInterval(() => {
       setData((prev) => ({
         waterLevel: Math.max(
           0,
@@ -55,7 +61,55 @@ export default function Dashboard() {
         ).toFixed(1),
       }));
     }, 2000);
-    return () => clearInterval(id);
+
+    // Setup STOMP client and connect to backend WebSocket
+    const wsUrl = window.location.origin.replace(/^http/, "ws") + "/ws";
+    const client = new Client({
+      webSocketFactory: () => new SockJS(wsUrl),
+      debug: function (str) {
+        /*console.log(str)*/
+      },
+      onConnect: (frame) => {
+        setConnected(true);
+        // stop mock data
+        if (mockIntervalRef.current) {
+          clearInterval(mockIntervalRef.current);
+          mockIntervalRef.current = null;
+        }
+        client.subscribe("/topic/stream", (msg) => {
+          try {
+            const body = JSON.parse(msg.body);
+            // message shape: { topic, data }
+            if (body && body.data) {
+              const d = body.data;
+              // if device telemetry, map fields
+              // accept either object or JSON string
+              const payload = typeof d === "string" ? JSON.parse(d) : d;
+              // update UI with payload (assume fields waterLevel, ph, temp)
+              setData((prev) => ({
+                waterLevel: payload.waterLevel ?? prev.waterLevel,
+                ph: payload.ph ?? prev.ph,
+                temp: payload.temp ?? prev.temp,
+              }));
+            }
+          } catch (e) {
+            console.error("Invalid WS message", e);
+          }
+        });
+      },
+      onStompError: (frame) => console.error("STOMP error", frame),
+    });
+    stompClientRef.current = client;
+    client.activate();
+
+    return () => {
+      if (mockIntervalRef.current) {
+        clearInterval(mockIntervalRef.current);
+      }
+      if (client) {
+        client.deactivate();
+      }
+    };
   }, []);
 
   // Update history whenever `data` changes
