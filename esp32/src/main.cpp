@@ -4,11 +4,17 @@
 // MQTT
 #include <WiFiClient.h>
 #include <PubSubClient.h>
+// DS18B20
+#include <OneWire.h>
+#include <DallasTemperature.h>
 
 // ==== CẤU HÌNH =====
 // Float switches: one for HIGH (tank full) and one for LOW (tank minimum)
 #define FLOAT_SWITCH_HIGH_PIN 15  // Chân GPIO cho float switch cao (tank full)
 #define FLOAT_SWITCH_LOW_PIN 16   // Chân GPIO cho float switch thấp (tank low)
+
+// DS18B20 data pin
+#define ONE_WIRE_BUS 4
 
 const char* ssid = "HO TUONG VSIP";
 const char* password = "111222333";
@@ -79,6 +85,22 @@ int currentDuty = 512;
 unsigned long lastStatusPublish = 0;
 const unsigned long STATUS_PUBLISH_INTERVAL = 5000;
 
+// telemetry topic expected by backend
+const char* topic_telemetry =
+#ifdef MQTT_TOPIC_TELEMETRY
+  MQTT_TOPIC_TELEMETRY
+#else
+  "esp32/telemetry"
+#endif
+  ;
+
+// DS18B20/temperature
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+float currentTemperature = NAN;
+bool tempSensorConnected = false;
+const unsigned long TEMP_READ_INTERVAL = 2000;
+
 // Helper to publish a simple JSON status
 void publishStatus() {
   char buf[512];
@@ -90,6 +112,29 @@ void publishStatus() {
     floatLowTriggered ? "true" : "false",
     millis());
   mqttClient.publish(topic_status, buf, len);
+
+  // also publish telemetry JSON for backend ingestion
+  char tbuf[512];
+  int tlen;
+  if (isnan(currentTemperature)) {
+    tlen = snprintf(tbuf, sizeof(tbuf), "{\"floatHigh\":%s,\"floatLow\":%s,\"motorRunning\":%s,\"duty\":%d,\"mode\":\"%s\",\"uptime_ms\":%lu,\"source\":\"esp32\"}",
+      floatHighTriggered ? "true" : "false",
+      floatLowTriggered ? "true" : "false",
+      motorRunning ? "true" : "false",
+      currentDuty,
+      autoMode ? "AUTO" : "MANUAL",
+      millis());
+  } else {
+    tlen = snprintf(tbuf, sizeof(tbuf), "{\"temperature\":%.2f,\"floatHigh\":%s,\"floatLow\":%s,\"motorRunning\":%s,\"duty\":%d,\"mode\":\"%s\",\"uptime_ms\":%lu,\"source\":\"esp32\"}",
+      currentTemperature,
+      floatHighTriggered ? "true" : "false",
+      floatLowTriggered ? "true" : "false",
+      motorRunning ? "true" : "false",
+      currentDuty,
+      autoMode ? "AUTO" : "MANUAL",
+      millis());
+  }
+  mqttClient.publish(topic_telemetry, tbuf, tlen);
 }
 
 // MQTT callback
@@ -169,6 +214,27 @@ void setupWiFi() {
   } else {
     Serial.println();
     Serial.println("WiFi connection failed!");
+  }
+}
+
+// Read DS18B20 temperature
+void readTemperature() {
+  sensors.requestTemperatures();
+  uint8_t count = sensors.getDeviceCount();
+  if (count > 0) {
+    float tc = sensors.getTempCByIndex(0);
+    if (tc != DEVICE_DISCONNECTED_C) {
+      currentTemperature = tc;
+      tempSensorConnected = true;
+      Serial.printf("Temperature: %.2f C\n", tc);
+    } else {
+      tempSensorConnected = false;
+      currentTemperature = NAN;
+      Serial.println("Temperature sensor disconnected");
+    }
+  } else {
+    tempSensorConnected = false;
+    currentTemperature = NAN;
   }
 }
 
@@ -305,6 +371,13 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!mqttClient.connected()) mqttReconnect();
     mqttClient.loop();
+    // read temperature periodically
+    static unsigned long lastTempMillis = 0;
+    if (millis() - lastTempMillis > TEMP_READ_INTERVAL) {
+      readTemperature();
+      lastTempMillis = millis();
+    }
+
     if (millis() - lastStatusPublish > STATUS_PUBLISH_INTERVAL) {
       publishStatus();
       lastStatusPublish = millis();

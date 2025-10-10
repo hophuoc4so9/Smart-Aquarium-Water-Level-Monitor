@@ -6,8 +6,16 @@ import backend_iot_aquarium.backend_iot_aquarium.service.MqttService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+/**
+ * REST API endpoints for controlling the aquarium system
+ * Điều khiển hệ thống bể cá qua MQTT:
+ * - Mode: AUTO/MANUAL
+ * - Motor: FORWARD/BACKWARD/STOP
+ * - Duty cycle: 0-1023
+ */
 @RestController
 @RequestMapping("/api/control")
+@CrossOrigin(origins = "*") // Allow web and mobile app to access
 public class ControlController {
 
     private final MqttService mqttService;
@@ -18,6 +26,11 @@ public class ControlController {
         this.telemetryRepository = telemetryRepository;
     }
 
+    /**
+     * Set mode AUTO or MANUAL
+     * POST /api/control/mode?mode=AUTO
+     * POST /api/control/mode?mode=MANUAL
+     */
     @PostMapping("/mode")
     public ResponseEntity<String> setMode(@RequestParam("mode") String mode) {
         String m = mode.equalsIgnoreCase("AUTO") ? "AUTO" : "MANUAL";
@@ -25,6 +38,13 @@ public class ControlController {
         return ResponseEntity.ok("Mode set to " + m);
     }
 
+    /**
+     * Manual motor control
+     * POST /api/control/motor?cmd=FORWARD
+     * POST /api/control/motor?cmd=BACKWARD
+     * POST /api/control/motor?cmd=STOP
+     * POST /api/control/motor?cmd=DUTY&duty=512
+     */
     @PostMapping("/motor")
     public ResponseEntity<String> manualMotor(@RequestParam("cmd") String cmd, @RequestParam(value = "duty", required = false) Integer duty) {
         // Allowed commands: FORWARD, BACKWARD, STOP, DUTY
@@ -40,6 +60,10 @@ public class ControlController {
         return ResponseEntity.badRequest().body("Invalid command");
     }
 
+    /**
+     * Get latest status/telemetry
+     * GET /api/control/status/latest
+     */
     @GetMapping("/status/latest")
     public ResponseEntity<Telemetry> latest() {
         Telemetry t = telemetryRepository.findTopByOrderByTimestampDesc();

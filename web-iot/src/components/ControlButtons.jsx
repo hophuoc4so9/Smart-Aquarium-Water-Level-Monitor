@@ -6,15 +6,14 @@ export default function ControlButtons({
   onRefill,
   deviceId,
 }) {
-  async function callCommand(action, duration) {
-    if (!deviceId) return false;
+  const API_BASE = import.meta.env.VITE_API_BASE ?? "";
+
+  async function callMotorCommand(cmd, params = {}) {
     try {
-      const body = duration ? { action, duration } : { action };
-      const res = await fetch(`/api/devices/${deviceId}/command`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      // Build query string
+      const qp = new URLSearchParams({ cmd, ...params }).toString();
+      const url = `${API_BASE}/api/control/motor?${qp}`;
+      const res = await fetch(url, { method: "POST" });
       return res.ok;
     } catch (e) {
       console.error(e);
@@ -23,24 +22,17 @@ export default function ControlButtons({
   }
 
   async function handlePump() {
-    if (deviceId) {
-      const ok = await callCommand(pumpOn ? "pump_off" : "pump_on");
-      onPumpToggle && onPumpToggle(!pumpOn);
-      return ok;
-    }
+    // Map pump on/off to motor commands (FORWARD = start, STOP = stop)
+    const ok = await callMotorCommand(pumpOn ? "STOP" : "FORWARD");
     onPumpToggle && onPumpToggle(!pumpOn);
-    return true;
+    return ok;
   }
 
   async function handleRefill() {
-    if (deviceId) {
-      // default: refill until 40% or 120s
-      const ok = await callCommand("refill", 120);
-      onRefill && onRefill();
-      return ok;
-    }
+    // Try calling backend motor with DUTY (duty example 600)
+    const ok = await callMotorCommand("DUTY", { duty: 600 });
     onRefill && onRefill();
-    return true;
+    return ok;
   }
 
   return (
