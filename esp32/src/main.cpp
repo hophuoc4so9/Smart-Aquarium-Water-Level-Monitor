@@ -1,35 +1,152 @@
 #include <Arduino.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
 #include <WiFi.h>
-#include <ESPAsyncWebServer.h>
-#include <ArduinoJson.h>
+#include <stdio.h>
+// MQTT
+#include <WiFiClient.h>
+#include <PubSubClient.h>
 
 // ==== CẤU HÌNH =====
-#define ONE_WIRE_BUS 4   // DATA của DS18B20 nối vào GPIO4
-#define FLOAT_SWITCH_PIN 15  // Chân GPIO cho float switch (đổi sang GPIO 15)
+// Float switches: one for HIGH (tank full) and one for LOW (tank minimum)
+#define FLOAT_SWITCH_HIGH_PIN 15  // Chân GPIO cho float switch cao (tank full)
+#define FLOAT_SWITCH_LOW_PIN 16   // Chân GPIO cho float switch thấp (tank low)
 
-// WiFi credentials - THAY ĐỔI THEO WIFI CỦA BẠN
-const char* ssid = "TDMU";
-const char* password = "";
-
-// Khai báo OneWire & DallasTemperature
-OneWire oneWire(ONE_WIRE_BUS);
-DallasTemperature sensors(&oneWire);
-
-// Web Server
-AsyncWebServer server(80);
+const char* ssid = "HO TUONG VSIP";
+const char* password = "111222333";
 
 // Biến lưu dữ liệu hiện tại
-float currentTemperature = 0.0;
-bool sensorConnected = false;
-unsigned long lastReadTime = 0;
-bool waterLevelOK = true;  // true = mức nước đủ, false = mức nước thấp
+// (Temperature sensor removed)
+bool waterLevelOK = true;  
+// New float switch states
+bool floatHighTriggered = false; // true when HIGH float sees water (tank full)
+bool floatLowTriggered = false;  // true when LOW float sees water (>= minimum)
 
-void printAddress(DeviceAddress deviceAddress) {
-  for (uint8_t i = 0; i < 8; i++) {
-    if (deviceAddress[i] < 16) Serial.print("0");
-    Serial.print(deviceAddress[i], HEX);
+// Motor / PWM pins and config
+#define PWM_GPIO 5 // PWM output pin (controls speed via LEDC)
+#define RPWM_GPIO 6 // Direction control - forward
+#define LPWM_GPIO 7 // Direction control - backward
+#define LEDC_FREQ 1000 // 1 kHz
+#define LEDC_RES LEDC_TIMER_10_BIT // 10-bit resolution
+
+static bool motorRunning = false;
+static unsigned long motorStartMillis = 0;
+const unsigned long MOTOR_MAX_RUN_MS = 60UL * 1000UL; // 60 seconds safety timeout
+static unsigned long reverseEndMillis = 0; // if >0, indicates motor is running backward until this time
+
+// Mode is controlled via MQTT only (AUTO / MANUAL)
+bool autoMode = true; // true = automatic, false = manual
+
+// MQTT config - try to pick up from central header if available
+#ifdef ESP32_CONFIG_H
+#include "esp32_config.h"
+#endif
+
+// fallback values
+#ifndef MQTT_SERVER_IP
+const char* mqtt_server = "192.168.1.100";
+#else
+const char* mqtt_server = MQTT_SERVER_IP;
+#endif
+
+#ifndef MQTT_SERVER_PORT
+const uint16_t mqtt_port = 1883;
+#else
+const uint16_t mqtt_port = MQTT_SERVER_PORT;
+#endif
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+const char* topic_cmd =
+#ifdef MQTT_TOPIC_CMD
+  MQTT_TOPIC_CMD
+#else
+  "aquarium/pump/cmd"
+#endif
+  ;
+const char* topic_mode =
+#ifdef MQTT_TOPIC_MODE
+  MQTT_TOPIC_MODE
+#else
+  "aquarium/pump/mode"
+#endif
+  ;
+const char* topic_status =
+#ifdef MQTT_TOPIC_STATUS
+  MQTT_TOPIC_STATUS
+#else
+  "aquarium/pump/status"
+#endif
+  ;
+int currentDuty = 512;
+unsigned long lastStatusPublish = 0;
+const unsigned long STATUS_PUBLISH_INTERVAL = 5000;
+
+// Helper to publish a simple JSON status
+void publishStatus() {
+  char buf[512];
+  int len = snprintf(buf, sizeof(buf), "{\"mode\":\"%s\",\"motorRunning\":%s,\"duty\":%d,\"floatHigh\":%s,\"floatLow\":%s,\"uptime_ms\":%lu}",
+    autoMode ? "AUTO" : "MANUAL",
+    motorRunning ? "true" : "false",
+    currentDuty,
+    floatHighTriggered ? "true" : "false",
+    floatLowTriggered ? "true" : "false",
+    millis());
+  mqttClient.publish(topic_status, buf, len);
+}
+
+// MQTT callback
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  String t = String(topic);
+  Serial.printf("MQTT msg on %s: %s\n", topic, msg.c_str());
+
+  if (t == String(topic_mode)) {
+    if (msg.equalsIgnoreCase("AUTO")) {
+      autoMode = true;
+      mqttClient.publish(topic_mode, "AUTO");
+    } else if (msg.equalsIgnoreCase("MANUAL")) {
+      autoMode = false;
+      mqttClient.publish(topic_mode, "MANUAL");
+    }
+  } else if (t == String(topic_cmd)) {
+    // Manual commands: FORWARD, BACKWARD, STOP, DUTY:<0-1023>
+    if (msg.equalsIgnoreCase("FORWARD")) {
+      motor_forward(currentDuty);
+      mqttClient.publish(topic_cmd, "FORWARD");
+    } else if (msg.equalsIgnoreCase("BACKWARD")) {
+      motor_backward(currentDuty);
+      mqttClient.publish(topic_cmd, "BACKWARD");
+    } else if (msg.equalsIgnoreCase("STOP")) {
+      motor_stop();
+      mqttClient.publish(topic_cmd, "STOP");
+    } else if (msg.startsWith("DUTY:")) {
+      int d = msg.substring(5).toInt();
+      d = constrain(d, 0, 1023);
+      currentDuty = d;
+      char rb[32];
+      sprintf(rb, "DUTY:%d", currentDuty);
+      mqttClient.publish(topic_cmd, rb);
+      // if motor running keep direction but update duty
+      if (motorRunning) ledcWrite(LEDC_CHANNEL_0, currentDuty);
+    }
+  }
+}
+
+void mqttReconnect() {
+  while (!mqttClient.connected()) {
+    Serial.print("Attempting MQTT connection...");
+    String clientId = "esp32-aquarium-" + String((uint32_t)ESP.getEfuseMac());
+    if (mqttClient.connect(clientId.c_str())) {
+      Serial.println("connected");
+      mqttClient.subscribe(topic_cmd);
+      mqttClient.subscribe(topic_mode);
+      // publish initial mode
+      mqttClient.publish(topic_mode, autoMode ? "AUTO" : "MANUAL");
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" try again in 2 seconds");
+      delay(2000);
+    }
   }
 }
 
@@ -55,164 +172,96 @@ void setupWiFi() {
   }
 }
 
-void setupWebServer() {
-  // Enable CORS for all routes
-  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
-  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "Content-Type");
-
-  // API endpoint để lấy dữ liệu nhiệt độ
-  server.on("/api/temperature", HTTP_GET, [](AsyncWebServerRequest *request){
-    DynamicJsonDocument doc(200);
-    
-    doc["temperature"] = currentTemperature;
-    doc["connected"] = sensorConnected;
-    doc["timestamp"] = millis();
-    doc["lastRead"] = lastReadTime;
-    doc["deviceIP"] = WiFi.localIP().toString();
-    doc["waterLevelOK"] = waterLevelOK;
-    
-    String response;
-    serializeJson(doc, response);
-    request->send(200, "application/json", response);
-  });
-
-  // API endpoint để lấy thông tin hệ thống
-  server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest *request){
-    DynamicJsonDocument doc(300);
-    
-    doc["uptime"] = millis();
-    doc["freeHeap"] = ESP.getFreeHeap();
-    doc["wifiRSSI"] = WiFi.RSSI();
-    doc["sensorCount"] = sensors.getDeviceCount();
-    doc["chipModel"] = ESP.getChipModel();
-    
-    String response;
-    serializeJson(doc, response);
-    request->send(200, "application/json", response);
-  });
-
-  // Simple web interface cho debug
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    String html = "<!DOCTYPE html><html><head><title>ESP32 Aquarium Monitor</title>";
-    html += "<meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<style>body{font-family:Arial;padding:20px;background:#f0f0f0}";
-    html += ".card{background:white;padding:20px;border-radius:10px;margin:10px 0;box-shadow:0 2px 5px rgba(0,0,0,0.1)}";
-    html += ".temp{font-size:2em;color:#2196F3;font-weight:bold}</style></head><body>";
-    html += "<h1>🐠 ESP32 Aquarium Monitor</h1>";
-    html += "<div class='card'><h3>Nhiệt độ hiện tại</h3>";
-    html += "<div class='temp'>" + String(currentTemperature, 1) + "°C</div>";
-    html += "<p>Trạng thái: " + String(sensorConnected ? "✅ Kết nối" : "❌ Lỗi") + "</p></div>";
-    html += "<div class='card'><h3>Mức nước</h3>";
-    html += "<p style='font-size:1.5em'>" + String(waterLevelOK ? "✅ Mức nước OK" : "⚠️ Cảnh báo: Mức nước thấp!") + "</p></div>";
-    html += "<div class='card'><h3>API Endpoints</h3>";
-    html += "<p><a href='/api/temperature'>/api/temperature</a> - Dữ liệu nhiệt độ</p>";
-    html += "<p><a href='/api/status'>/api/status</a> - Thông tin hệ thống</p></div>";
-    html += "<div class='card'><p>Để kết nối với React app, sử dụng IP: <strong>" + WiFi.localIP().toString() + "</strong></p></div>";
-    html += "<script>setInterval(()=>location.reload(),5000)</script></body></html>";
-    
-    request->send(200, "text/html", html);
-  });
-
-  server.begin();
-  Serial.println("Web server started!");
+// ---------------- Motor / PWM helpers ----------------
+void pwm_init() {
+  // channel, freq, resolution
+  ledcSetup(LEDC_CHANNEL_0, LEDC_FREQ, 10); // 10-bit resolution
+  ledcAttachPin(PWM_GPIO, LEDC_CHANNEL_0);
+  pinMode(RPWM_GPIO, OUTPUT);
+  pinMode(LPWM_GPIO, OUTPUT);
+  digitalWrite(RPWM_GPIO, LOW);
+  digitalWrite(LPWM_GPIO, LOW);
 }
 
-void readTemperature() {
-  sensors.requestTemperatures();
-  uint8_t count = sensors.getDeviceCount();
-  
-  if (count > 0) {
-    float tempC = sensors.getTempCByIndex(0); // Lấy sensor đầu tiên
-    if (tempC != DEVICE_DISCONNECTED_C) {
-      currentTemperature = tempC;
-      sensorConnected = true;
-      lastReadTime = millis();
-      Serial.printf("Temperature: %.2f°C\n", tempC);
-    } else {
-      sensorConnected = false;
-      Serial.println("Sensor disconnected!");
-    }
-  } else {
-    sensorConnected = false;
-    Serial.println("No sensors found!");
-  }
+void motor_forward(uint32_t duty) {
+  digitalWrite(RPWM_GPIO, HIGH);
+  digitalWrite(LPWM_GPIO, LOW);
+  ledcWrite(LEDC_CHANNEL_0, duty);
+  motorRunning = true;
+  motorStartMillis = millis();
 }
+
+void motor_backward(uint32_t duty) {
+  digitalWrite(RPWM_GPIO, LOW);
+  digitalWrite(LPWM_GPIO, HIGH);
+  ledcWrite(LEDC_CHANNEL_0, duty);
+  motorRunning = true;
+  motorStartMillis = millis();
+}
+
+void motor_stop() {
+  digitalWrite(RPWM_GPIO, LOW);
+  digitalWrite(LPWM_GPIO, LOW);
+  ledcWrite(LEDC_CHANNEL_0, 0);
+  motorRunning = false;
+}
+
+// Temperature sensor code removed
 
 void readFloatSwitch() {
-  // Đọc trạng thái float switch
-  int floatState = digitalRead(FLOAT_SWITCH_PIN);
-  waterLevelOK = (floatState == LOW); // LOW = nước đủ, HIGH = nước thấp
-  
-  Serial.printf("Float Switch: %s (raw: %d)\n", 
-                waterLevelOK ? "✅ Mức nước OK" : "⚠️ Mức nước thấp!", 
-                floatState);
+  // Đọc trạng thái hai float switch (INPUT_PULLUP): LOW = circuit closed = water present
+  int highState = digitalRead(FLOAT_SWITCH_HIGH_PIN);
+  int lowState = digitalRead(FLOAT_SWITCH_LOW_PIN);
+
+  floatHighTriggered = (highState == LOW); // tank is full when HIGH float is pressed/closed
+  floatLowTriggered = (lowState == LOW);   // minimum level present when LOW float is closed
+
+  // overall waterLevelOK = true when at least low float is triggered
+  waterLevelOK = floatLowTriggered;
+
+  Serial.printf("Float HIGH: %s (raw %d), Float LOW: %s (raw %d)\n",
+                floatHighTriggered ? "TRIGGERED" : "open",
+                highState,
+                floatLowTriggered ? "TRIGGERED" : "open",
+                lowState);
 }
 
 void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=== ESP32-S3 Aquarium Monitor with WiFi ===");
-  Serial.printf("OneWire bus pin: %d\n", ONE_WIRE_BUS);
-  Serial.printf("Float switch pin: %d\n", FLOAT_SWITCH_PIN);
 
-  // Cấu hình chân float switch
-  pinMode(FLOAT_SWITCH_PIN, INPUT_PULLUP);
+  // Cấu hình chân float switches
+  Serial.printf("Float HIGH pin: %d\n", FLOAT_SWITCH_HIGH_PIN);
+  Serial.printf("Float LOW pin: %d\n", FLOAT_SWITCH_LOW_PIN);
+  pinMode(FLOAT_SWITCH_HIGH_PIN, INPUT_PULLUP);
+  pinMode(FLOAT_SWITCH_LOW_PIN, INPUT_PULLUP);
 
-  // Khởi động sensor
-  sensors.begin();
-  uint8_t count = sensors.getDeviceCount();
-  Serial.printf("Found %d sensor(s)\n", count);
+  // Init motor PWM
+  pwm_init();
 
-  // Scan bus để liệt kê các device
-  Serial.println(">> Danh sách thiết bị:");
-  DeviceAddress addr;
-  for (uint8_t i = 0; i < count; i++) {
-    if (sensors.getAddress(addr, i)) {
-      Serial.printf("\n[Sensor %d]\n", i);
-      Serial.print(" - Address: ");
-      printAddress(addr);
-      Serial.println();
-
-      int res = sensors.getResolution(addr);
-      Serial.printf(" - Resolution: %d bit\n", res);
-
-      float tempC = sensors.getTempC(addr);
-      if (tempC == DEVICE_DISCONNECTED_C) {
-        Serial.println(" - Initial Temp: ERROR (disconnected)");
-      } else {
-        Serial.printf(" - Initial Temp: %.2f °C\n", tempC);
-      }
-    } else {
-      Serial.printf("Không lấy được địa chỉ cho device index %d\n", i);
-    }
-  }
-
-  // Kiểm tra chế độ parasite power (nếu sensor chỉ dùng 2 dây thì true)
-  if (sensors.isParasitePowerMode()) {
-    Serial.println("\n>> NOTE: Sensors are running in Parasite Power Mode");
-  } else {
-    Serial.println("\n>> Sensors have their own VCC (Normal Power)");
-  }
+  // Temperature sensor removed
 
   // Khởi động WiFi và Web Server
   setupWiFi();
-  if (WiFi.status() == WL_CONNECTED) {
-    setupWebServer();
-  }
+  // Web server removed per request
   
   // Đọc trạng thái ban đầu của float switch
   readFloatSwitch();
-  
+
+  // MQTT init
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setCallback(mqttCallback);
+  if (WiFi.status() == WL_CONNECTED) mqttReconnect();
+
   Serial.println("Setup completed!");
 }
 
 void loop() {
-  // Đọc nhiệt độ mỗi 2 giây
+  // Đọc float switches mỗi 2 giây
   static unsigned long lastRead = 0;
   if (millis() - lastRead > 2000) {
-    readTemperature();
-    readFloatSwitch();  // Đọc trạng thái float switch
+    readFloatSwitch();  // Đọc trạng thái các float switch
     lastRead = millis();
   }
   
@@ -221,6 +270,46 @@ void loop() {
     Serial.println("WiFi disconnected, attempting to reconnect...");
     setupWiFi();
   }
-  
+
+  // Motor control logic (AUTO mode only):
+  if (autoMode) {
+    // If level below minimum -> start pump forward
+    if (!floatLowTriggered && !motorRunning && reverseEndMillis == 0) {
+      Serial.println("[AUTO] Water below minimum: starting pump forward...");
+      motor_forward(currentDuty);
+    }
+
+    // If high float triggered -> run backward briefly to reduce level
+    if (floatHighTriggered && reverseEndMillis == 0) {
+      Serial.println("[AUTO] High float triggered: running pump backward briefly to reduce level");
+      motor_backward(currentDuty);
+      reverseEndMillis = millis() + 2000; // run backward for 2s
+    }
+
+    // If currently in reverse burst and time elapsed -> stop motor
+    if (reverseEndMillis != 0 && millis() >= reverseEndMillis) {
+      Serial.println("[AUTO] Reverse burst complete: stopping motor");
+      motor_stop();
+      reverseEndMillis = 0;
+    }
+  }
+
+  // Safety timeout (applies in any mode)
+  if (motorRunning && (millis() - motorStartMillis > MOTOR_MAX_RUN_MS)) {
+    Serial.println("Motor safety timeout reached -> stopping motor");
+    motor_stop();
+  }
+
+
+  // MQTT client loop and reconnect
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!mqttClient.connected()) mqttReconnect();
+    mqttClient.loop();
+    if (millis() - lastStatusPublish > STATUS_PUBLISH_INTERVAL) {
+      publishStatus();
+      lastStatusPublish = millis();
+    }
+  }
+
   delay(100);
 }

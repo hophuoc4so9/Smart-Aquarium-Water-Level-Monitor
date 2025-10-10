@@ -1,0 +1,49 @@
+package backend_iot_aquarium.backend_iot_aquarium.controller;
+
+import backend_iot_aquarium.backend_iot_aquarium.model.Telemetry;
+import backend_iot_aquarium.backend_iot_aquarium.repository.TelemetryRepository;
+import backend_iot_aquarium.backend_iot_aquarium.service.MqttService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/control")
+public class ControlController {
+
+    private final MqttService mqttService;
+    private final TelemetryRepository telemetryRepository;
+
+    public ControlController(MqttService mqttService, TelemetryRepository telemetryRepository) {
+        this.mqttService = mqttService;
+        this.telemetryRepository = telemetryRepository;
+    }
+
+    @PostMapping("/mode")
+    public ResponseEntity<String> setMode(@RequestParam("mode") String mode) {
+        String m = mode.equalsIgnoreCase("AUTO") ? "AUTO" : "MANUAL";
+        mqttService.publish("aquarium/pump/mode", m);
+        return ResponseEntity.ok("Mode set to " + m);
+    }
+
+    @PostMapping("/motor")
+    public ResponseEntity<String> manualMotor(@RequestParam("cmd") String cmd, @RequestParam(value = "duty", required = false) Integer duty) {
+        // Allowed commands: FORWARD, BACKWARD, STOP, DUTY
+        String upper = cmd.toUpperCase();
+        if (upper.equals("DUTY") && duty != null) {
+            mqttService.publish("aquarium/pump/cmd", "DUTY:" + duty);
+            return ResponseEntity.ok("DUTY set to " + duty);
+        }
+        if (upper.equals("FORWARD") || upper.equals("BACKWARD") || upper.equals("STOP")) {
+            mqttService.publish("aquarium/pump/cmd", upper);
+            return ResponseEntity.ok("Command sent: " + upper);
+        }
+        return ResponseEntity.badRequest().body("Invalid command");
+    }
+
+    @GetMapping("/status/latest")
+    public ResponseEntity<Telemetry> latest() {
+        Telemetry t = telemetryRepository.findTopByOrderByTimestampDesc();
+        if (t == null) return ResponseEntity.noContent().build();
+        return ResponseEntity.ok(t);
+    }
+}
