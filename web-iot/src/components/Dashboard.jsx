@@ -66,6 +66,7 @@ export default function Dashboard() {
 
   function updateDataFromTelemetry(payload) {
     // Map ESP32 telemetry fields to UI state
+    console.log('[Dashboard] Received telemetry:', payload);
     const newData = { ...data };
     
     if (payload.temperature !== undefined && payload.temperature !== null) {
@@ -74,20 +75,31 @@ export default function Dashboard() {
     
     if (payload.floatHigh !== undefined) {
       newData.floatHigh = payload.floatHigh === true || payload.floatHigh === "true";
+      console.log('[Dashboard] floatHigh:', payload.floatHigh, '->', newData.floatHigh);
     }
     
     if (payload.floatLow !== undefined) {
       newData.floatLow = payload.floatLow === true || payload.floatLow === "true";
+      console.log('[Dashboard] floatLow:', payload.floatLow, '->', newData.floatLow);
     }
     
     // Calculate water level percentage from float switches
-    // floatHigh=true -> 100%, floatLow=false -> 0%, floatLow=true -> 50%
-    if (newData.floatHigh) {
-      newData.waterLevel = 95;
-    } else if (newData.floatLow) {
-      newData.waterLevel = 50;
+    // Logic: floatXXX = true nghĩa là phao đã nổi (có nước ở mức đó)
+    // floatHigh=true AND floatLow=true  -> Tank FULL (95%) - cả 2 phao đều nổi
+    // floatHigh=false AND floatLow=true -> Normal level (50%) - chỉ phao thấp nổi
+    // floatHigh=true AND floatLow=false -> IMPOSSIBLE (phao cao nổi mà phao thấp chưa nổi???)
+    // floatHigh=false AND floatLow=false -> LOW level (15%) - cả 2 phao đều chưa nổi
+    if (newData.floatHigh && newData.floatLow) {
+      newData.waterLevel = 95;  // Tank full - cả 2 phao đều nổi
+    } else if (!newData.floatHigh && newData.floatLow) {
+      newData.waterLevel = 50;  // Normal level - chỉ phao thấp nổi
+    } else if (newData.floatHigh && !newData.floatLow) {
+      // Impossible case: phao cao nổi nhưng phao thấp chưa nổi
+      // Có thể do lỗi phần cứng hoặc đấu dây sai
+      newData.waterLevel = 20;  
+      console.warn('[Dashboard] ⚠️ IMPOSSIBLE STATE: floatHigh=true but floatLow=false!');
     } else {
-      newData.waterLevel = 15;
+      newData.waterLevel = 15;  // Low level - cả 2 phao đều chưa nổi (cần châm nước gấp!)
     }
     
     if (payload.motorRunning !== undefined) {
@@ -110,7 +122,8 @@ export default function Dashboard() {
 
   useEffect(() => {
     // Setup STOMP client and connect to backend WebSocket
-    const wsUrl = `${API_BASE.replace(/^http/, "ws")}/ws`;
+    // SockJS requires http:// or https:// URL, NOT ws://
+    const wsUrl = `${API_BASE}/ws`;
     console.log("Connecting to WebSocket:", wsUrl);
     
     const client = new Client({
@@ -265,10 +278,37 @@ export default function Dashboard() {
             <div>
               <button
                 onClick={() => setSettingsOpen(true)}
-                className="text-sm px-2 py-1 border rounded"
+                className="text-sm px-2 py-1 border rounded hover:bg-gray-50"
               >
-                Settings
+                ⚙️ Settings
               </button>
+            </div>
+          </div>
+          
+          {/* System Status Summary */}
+          <div className="mt-4 p-3 bg-slate-50 rounded-lg border border-slate-200">
+            <div className="text-xs font-medium text-slate-600 mb-2">System Status:</div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div>
+                <span className="text-slate-500">Mode:</span>{' '}
+                <span className={`font-bold ${mode === 'AUTO' ? 'text-blue-600' : 'text-orange-600'}`}>
+                  {mode}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500">Pump:</span>{' '}
+                <span className={`font-bold ${pumpOn ? 'text-green-600' : 'text-gray-400'}`}>
+                  {pumpOn ? 'RUNNING' : 'STOPPED'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500">Direction:</span>{' '}
+                <span className="font-bold text-slate-700">{motorDirection}</span>
+              </div>
+              <div>
+                <span className="text-slate-500">Water Level:</span>{' '}
+                <span className="font-bold text-blue-600">{data.waterLevel}%</span>
+              </div>
             </div>
           </div>
           

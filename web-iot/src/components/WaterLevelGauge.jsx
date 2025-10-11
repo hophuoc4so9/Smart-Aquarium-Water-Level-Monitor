@@ -21,12 +21,14 @@ export default function WaterLevelGauge({ value = 0, floatHigh, floatLow }) {
       <div className="flex-1">
         <div className="text-sm text-slate-500 mb-2">Status</div>
         <div className="text-lg font-medium">
-          {floatHigh ? (
-            <span className="text-rose-600">High</span>
-          ) : !floatLow ? (
-            <span className="text-amber-600">Low</span>
-          ) : (
+          {floatHigh && floatLow ? (
+            <span className="text-blue-600">Tank Full</span>
+          ) : floatHigh && !floatLow ? (
+            <span className="text-rose-600">⚠️ IMPOSSIBLE STATE</span>
+          ) : !floatHigh && floatLow ? (
             <span className="text-emerald-600">Normal</span>
+          ) : (
+            <span className="text-amber-600">Low - Need Refill</span>
           )}
         </div>
         
@@ -48,14 +50,19 @@ export default function WaterLevelGauge({ value = 0, floatHigh, floatLow }) {
         
         <div className="mt-3 text-sm text-slate-500">Recommendations:</div>
         <ul className="mt-2 list-disc list-inside text-sm text-slate-600">
-          {!floatLow && (
-            <li className="text-amber-700">
-              Refill water to maintain healthy levels.
+          {!floatLow && !floatHigh && (
+            <li className="text-red-700 font-medium">
+              Water level CRITICALLY LOW - Refill immediately!
             </li>
           )}
-          {floatHigh && (
-            <li className="text-rose-700">
-              Check overflow and water displacement.
+          {floatHigh && !floatLow && (
+            <li className="text-rose-700 font-medium">
+              Unusual state: Check float switch wiring!
+            </li>
+          )}
+          {floatHigh && floatLow && (
+            <li className="text-blue-700">
+              Tank is full - may trigger automatic drain.
             </li>
           )}
           {floatLow && !floatHigh && (

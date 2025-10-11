@@ -44,7 +44,7 @@ enum MotorDirection { MOTOR_STOPPED, MOTOR_FORWARD, MOTOR_BACKWARD };
 static MotorDirection currentDirection = MOTOR_STOPPED;
 
 // Mode is controlled via MQTT only (AUTO / MANUAL)
-bool autoMode = true; // true = automatic, false = manual
+bool autoMode = false; // true = automatic, false = manual
 
 // MQTT config - try to pick up from central header if available
 #ifdef ESP32_CONFIG_H
@@ -105,6 +105,35 @@ DallasTemperature sensors(&oneWire);
 float currentTemperature = NAN;
 bool tempSensorConnected = false;
 const unsigned long TEMP_READ_INTERVAL = 2000;
+
+// Hàm scan OneWire bus để kiểm tra thiết bị
+void scanOneWire() {
+  byte addr[8];
+  Serial.println("\n=== Scan OneWire Bus ===");
+  
+  oneWire.reset_search();
+  int deviceCount = 0;
+  
+  while (oneWire.search(addr)) {
+  
+    // Kiểm tra CRC
+    if (OneWire::crc8(addr, 7) != addr[7]) {
+      Serial.println(" - ❌ CRC không hợp lệ!");
+    } else {
+      Serial.println(" - ✅ CRC OK");
+      
+      // Kiểm tra loại thiết bị
+      if (addr[0] == 0x28) {
+        Serial.println("  → DS18B20 phát hiện!");
+      } else if (addr[0] == 0x10) {
+        Serial.println("  → DS18S20 phát hiện!");
+      } else {
+        Serial.printf("  → Thiết bị không xác định (Family Code: 0x%02X)\n", addr[0]);
+      }
+    }
+  }
+  
+}
 
 // Forward declarations
 void motor_forward(uint32_t duty);
@@ -251,22 +280,46 @@ void setupWiFi() {
 
 // Read DS18B20 temperature
 void readTemperature() {
+ if (millis() - lastStatusPublish > STATUS_PUBLISH_INTERVAL)
+ {
+Serial.println("\n--- Đọc nhiệt độ DS18B20 ---");
+ } 
+  
+  // Yêu cầu đọc nhiệt độ
   sensors.requestTemperatures();
+  delay(100); // Chờ sensor xử lý (mất ~750ms ở độ phân giải 12-bit)
+  
   uint8_t count = sensors.getDeviceCount();
+ 
+  
   if (count > 0) {
     float tc = sensors.getTempCByIndex(0);
-    if (tc != DEVICE_DISCONNECTED_C) {
+     if (millis() - lastStatusPublish > STATUS_PUBLISH_INTERVAL)
+    {
+    Serial.printf("Giá trị đọc được: %.2f°C\n", tc);
+    Serial.printf("DEVICE_DISCONNECTED_C: %.2f\n", DEVICE_DISCONNECTED_C);
+     } 
+
+    // Kiểm tra giá trị hợp lệ (DS18B20 range: -55°C đến +125°C)
+    if (tc != DEVICE_DISCONNECTED_C && tc > -55.0 && tc < 125.0) {
       currentTemperature = tc;
       tempSensorConnected = true;
-      Serial.printf("Temperature: %.2f C\n", tc);
+       if (millis() - lastStatusPublish > STATUS_PUBLISH_INTERVAL)
+      {
+
+
+            Serial.printf("✅ Nhiệt độ: %.2f°C\n", tc);
+      }
     } else {
       tempSensorConnected = false;
       currentTemperature = NAN;
-      Serial.println("Temperature sensor disconnected");
+      Serial.println("❌ Sensor ngắt kết nối hoặc giá trị không hợp lệ");
     }
   } else {
     tempSensorConnected = false;
     currentTemperature = NAN;
+    Serial.println("Không tìm thấy sensor trên bus OneWire!");
+
   }
 }
 
@@ -316,20 +369,21 @@ void motor_stop() {
 // Temperature sensor code removed
 
 void readFloatSwitch() {
-  // Đọc trạng thái hai float switch (INPUT_PULLUP): LOW = circuit closed = water present
+  // Đọc trạng thái hai float switch (INPUT_PULLUP)
+  // Logic: HIGH (1) = Float đã nổi = CÓ nước, LOW (0) = Float chưa nổi = KHÔNG có nước
   int highState = digitalRead(FLOAT_SWITCH_HIGH_PIN);
   int lowState = digitalRead(FLOAT_SWITCH_LOW_PIN);
 
-  floatHighTriggered = (highState == LOW); // tank is full when HIGH float is pressed/closed
-  floatLowTriggered = (lowState == LOW);   // minimum level present when LOW float is closed
+  floatHighTriggered = (highState == HIGH); // HIGH = phao nổi = nước đã đến mức cao
+  floatLowTriggered = (lowState == HIGH);   // HIGH = phao nổi = nước đã qua mức thấp
 
-  // overall waterLevelOK = true when at least low float is triggered
+  // overall waterLevelOK = true when at least low float is triggered (nổi)
   waterLevelOK = floatLowTriggered;
 
   Serial.printf("Float HIGH: %s (raw %d), Float LOW: %s (raw %d)\n",
-                floatHighTriggered ? "TRIGGERED" : "open",
+                floatHighTriggered ? "FLOATING (water high)" : "NOT FLOATING",
                 highState,
-                floatLowTriggered ? "TRIGGERED" : "open",
+                floatLowTriggered ? "FLOATING (water ok)" : "NOT FLOATING (LOW!)",
                 lowState);
 }
 
@@ -347,7 +401,46 @@ void setup() {
   // Init motor PWM
   pwm_init();
 
-  // Temperature sensor removed
+  // ===== Khởi động DS18B20 Temperature Sensor =====
+  Serial.println("\n=== Khởi động cảm biến nhiệt độ DS18B20 ===");
+  
+  // Scan OneWire bus trước
+  scanOneWire();
+  
+  sensors.begin();
+  uint8_t deviceCount = sensors.getDeviceCount();
+  Serial.printf("\nDallasTemperature phát hiện: %d sensor\n", deviceCount);
+  
+  if (deviceCount > 0) {
+    Serial.println("✅ DS18B20 đã kết nối");
+    // Đọc nhiệt độ ban đầu
+    sensors.requestTemperatures();
+    delay(100);
+    float temp = sensors.getTempCByIndex(0);
+    if (temp != DEVICE_DISCONNECTED_C && temp > -55 && temp < 125) {
+      currentTemperature = temp;
+      tempSensorConnected = true;
+      Serial.printf("Nhiệt độ ban đầu: %.2f°C\n", temp);
+    } else {
+      Serial.println("⚠️ Không đọc được nhiệt độ ban đầu");
+    }
+    
+    // In địa chỉ ROM của sensor
+    DeviceAddress addr;
+    if (sensors.getAddress(addr, 0)) {
+      Serial.print("Địa chỉ ROM: ");
+      for (uint8_t i = 0; i < 8; i++) {
+        if (addr[i] < 16) Serial.print("0");
+        Serial.print(addr[i], HEX);
+        if (i < 7) Serial.print(":");
+      }
+      Serial.println();
+      Serial.printf("Độ phân giải: %d bit\n", sensors.getResolution(addr));
+    }
+  } else {
+    Serial.println("KHÔNG TÌM THẤY SENSOR DS18B20!");
+
+  }
 
   // Khởi động WiFi và Web Server
   setupWiFi();
@@ -365,10 +458,11 @@ void setup() {
 }
 
 void loop() {
-  // Đọc float switches mỗi 2 giây
+  // Đọc float switches và nhiệt độ mỗi 2 giây
   static unsigned long lastRead = 0;
-  if (millis() - lastRead > 2000) {
-    readFloatSwitch();  // Đọc trạng thái các float switch
+  if (millis() - lastRead > TEMP_READ_INTERVAL) {
+    readFloatSwitch();     // Đọc trạng thái các float switch
+    readTemperature();     // Đọc nhiệt độ từ DS18B20
     lastRead = millis();
   }
   

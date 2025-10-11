@@ -37,15 +37,25 @@ class AquariumTelemetry {
   }
 
   // Tính toán mức nước dựa trên float switches
+  // Logic: floatXXX = true nghĩa là phao đã nổi (có nước ở mức đó)
+  // floatHigh=true AND floatLow=true  -> Tank FULL (95%)
+  // floatHigh=false AND floatLow=true -> Normal (50%)
+  // floatHigh=true AND floatLow=false -> IMPOSSIBLE STATE (20%)
+  // floatHigh=false AND floatLow=false -> LOW (15%)
   int get waterLevelPercent {
-    if (floatLow == false) return 15; // Dưới mức tối thiểu
-    if (floatHigh == true) return 95; // Bể đầy
-    return 60; // Mức bình thường
+    if (floatHigh == true && floatLow == true)
+      return 95; // Cả 2 phao nổi - bể đầy
+    if (floatHigh == false && floatLow == true)
+      return 50; // Chỉ phao thấp nổi - bình thường
+    if (floatHigh == true && floatLow == false)
+      return 20; // IMPOSSIBLE - lỗi phần cứng
+    return 15; // Cả 2 phao chìm - nước rất thấp
   }
 
   String get waterLevelStatus {
-    if (floatLow == false) return "CRITICAL - Below minimum";
-    if (floatHigh == true) return "HIGH - Tank full";
-    return "NORMAL";
+    if (floatHigh == true && floatLow == true) return "HIGH - Tank full";
+    if (floatHigh == false && floatLow == true) return "NORMAL";
+    if (floatHigh == true && floatLow == false) return "ERROR - Check hardware";
+    return "CRITICAL - Below minimum";
   }
 }
