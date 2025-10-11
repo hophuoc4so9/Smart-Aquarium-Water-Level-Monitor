@@ -32,11 +32,16 @@ bool floatLowTriggered = false;  // true when LOW float sees water (>= minimum)
 #define LPWM_GPIO 7 // Direction control - backward
 #define LEDC_FREQ 1000 // 1 kHz
 #define LEDC_RES LEDC_TIMER_10_BIT // 10-bit resolution
+#define LEDC_CHANNEL_0 0 // LEDC channel 0
 
 static bool motorRunning = false;
 static unsigned long motorStartMillis = 0;
-const unsigned long MOTOR_MAX_RUN_MS = 60UL * 1000UL; // 60 seconds safety timeout
+const unsigned long MOTOR_MAX_RUN_MS = 20UL * 1000UL; // 60 seconds safety timeout
 static unsigned long reverseEndMillis = 0; // if >0, indicates motor is running backward until this time
+
+// Motor direction tracking
+enum MotorDirection { MOTOR_STOPPED, MOTOR_FORWARD, MOTOR_BACKWARD };
+static MotorDirection currentDirection = MOTOR_STOPPED;
 
 // Mode is controlled via MQTT only (AUTO / MANUAL)
 bool autoMode = true; // true = automatic, false = manual
@@ -48,7 +53,7 @@ bool autoMode = true; // true = automatic, false = manual
 
 // fallback values
 #ifndef MQTT_SERVER_IP
-const char* mqtt_server = "192.168.1.100";
+const char* mqtt_server = "192.168.2.12";
 #else
 const char* mqtt_server = MQTT_SERVER_IP;
 #endif
@@ -101,12 +106,22 @@ float currentTemperature = NAN;
 bool tempSensorConnected = false;
 const unsigned long TEMP_READ_INTERVAL = 2000;
 
+// Forward declarations
+void motor_forward(uint32_t duty);
+void motor_backward(uint32_t duty);
+void motor_stop();
+void pwm_init();
+
 // Helper to publish a simple JSON status
 void publishStatus() {
+  const char* dirStr = (currentDirection == MOTOR_FORWARD) ? "FORWARD" : 
+                       (currentDirection == MOTOR_BACKWARD) ? "BACKWARD" : "STOPPED";
+  
   char buf[512];
-  int len = snprintf(buf, sizeof(buf), "{\"mode\":\"%s\",\"motorRunning\":%s,\"duty\":%d,\"floatHigh\":%s,\"floatLow\":%s,\"uptime_ms\":%lu}",
+  int len = snprintf(buf, sizeof(buf), "{\"mode\":\"%s\",\"motorRunning\":%s,\"direction\":\"%s\",\"duty\":%d,\"floatHigh\":%s,\"floatLow\":%s,\"uptime_ms\":%lu}",
     autoMode ? "AUTO" : "MANUAL",
     motorRunning ? "true" : "false",
+    dirStr,
     currentDuty,
     floatHighTriggered ? "true" : "false",
     floatLowTriggered ? "true" : "false",
@@ -117,24 +132,32 @@ void publishStatus() {
   char tbuf[512];
   int tlen;
   if (isnan(currentTemperature)) {
-    tlen = snprintf(tbuf, sizeof(tbuf), "{\"floatHigh\":%s,\"floatLow\":%s,\"motorRunning\":%s,\"duty\":%d,\"mode\":\"%s\",\"uptime_ms\":%lu,\"source\":\"esp32\"}",
+    tlen = snprintf(tbuf, sizeof(tbuf), "{\"floatHigh\":%s,\"floatLow\":%s,\"motorRunning\":%s,\"direction\":\"%s\",\"duty\":%d,\"mode\":\"%s\",\"uptime_ms\":%lu,\"source\":\"esp32\"}",
       floatHighTriggered ? "true" : "false",
       floatLowTriggered ? "true" : "false",
       motorRunning ? "true" : "false",
+      dirStr,
       currentDuty,
       autoMode ? "AUTO" : "MANUAL",
       millis());
   } else {
-    tlen = snprintf(tbuf, sizeof(tbuf), "{\"temperature\":%.2f,\"floatHigh\":%s,\"floatLow\":%s,\"motorRunning\":%s,\"duty\":%d,\"mode\":\"%s\",\"uptime_ms\":%lu,\"source\":\"esp32\"}",
+    tlen = snprintf(tbuf, sizeof(tbuf), "{\"temperature\":%.2f,\"floatHigh\":%s,\"floatLow\":%s,\"motorRunning\":%s,\"direction\":\"%s\",\"duty\":%d,\"mode\":\"%s\",\"uptime_ms\":%lu,\"source\":\"esp32\"}",
       currentTemperature,
       floatHighTriggered ? "true" : "false",
       floatLowTriggered ? "true" : "false",
       motorRunning ? "true" : "false",
+      dirStr,
       currentDuty,
       autoMode ? "AUTO" : "MANUAL",
       millis());
   }
   mqttClient.publish(topic_telemetry, tbuf, tlen);
+  
+  Serial.printf("[TELEMETRY] mode=%s, motor=%s, dir=%s, temp=%.1f\n", 
+    autoMode ? "AUTO" : "MANUAL", 
+    motorRunning ? "ON" : "OFF",
+    dirStr,
+    currentTemperature);
 }
 
 // MQTT callback
@@ -142,36 +165,45 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   String msg;
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
   String t = String(topic);
-  Serial.printf("MQTT msg on %s: %s\n", topic, msg.c_str());
 
   if (t == String(topic_mode)) {
     if (msg.equalsIgnoreCase("AUTO")) {
-      autoMode = true;
-      mqttClient.publish(topic_mode, "AUTO");
+      if (!autoMode) {  // Chỉ hiển thị khi trạng thái thay đổi
+        Serial.printf("MQTT msg on %s: %s\n", topic, msg.c_str());
+        autoMode = true;
+        // Removed publish to avoid loop: mqttClient.publish(topic_mode, "AUTO");
+      }
     } else if (msg.equalsIgnoreCase("MANUAL")) {
-      autoMode = false;
-      mqttClient.publish(topic_mode, "MANUAL");
+      if (autoMode) {  // Chỉ hiển thị khi trạng thái thay đổi
+        Serial.printf("MQTT msg on %s: %s\n", topic, msg.c_str());
+        autoMode = false;
+        // Removed publish to avoid loop: mqttClient.publish(topic_mode, "MANUAL");
+      }
     }
   } else if (t == String(topic_cmd)) {
     // Manual commands: FORWARD, BACKWARD, STOP, DUTY:<0-1023>
+    Serial.printf("[MQTT CMD] %s\n", msg.c_str());
+    
     if (msg.equalsIgnoreCase("FORWARD")) {
       motor_forward(currentDuty);
-      mqttClient.publish(topic_cmd, "FORWARD");
+      // Removed publish to avoid loop: mqttClient.publish(topic_cmd, "FORWARD");
     } else if (msg.equalsIgnoreCase("BACKWARD")) {
       motor_backward(currentDuty);
-      mqttClient.publish(topic_cmd, "BACKWARD");
+      // Removed publish to avoid loop: mqttClient.publish(topic_cmd, "BACKWARD");
     } else if (msg.equalsIgnoreCase("STOP")) {
       motor_stop();
-      mqttClient.publish(topic_cmd, "STOP");
+      // Removed publish to avoid loop: mqttClient.publish(topic_cmd, "STOP");
     } else if (msg.startsWith("DUTY:")) {
       int d = msg.substring(5).toInt();
       d = constrain(d, 0, 1023);
       currentDuty = d;
-      char rb[32];
-      sprintf(rb, "DUTY:%d", currentDuty);
-      mqttClient.publish(topic_cmd, rb);
+      Serial.printf("[DUTY] Set to %d\n", currentDuty);
+      // Removed publish to avoid loop
       // if motor running keep direction but update duty
-      if (motorRunning) ledcWrite(LEDC_CHANNEL_0, currentDuty);
+      if (motorRunning) {
+        ledcWrite(LEDC_CHANNEL_0, currentDuty);
+        publishStatus();
+      }
     }
   }
 }
@@ -250,26 +282,35 @@ void pwm_init() {
 }
 
 void motor_forward(uint32_t duty) {
+  Serial.printf("[MOTOR] FORWARD duty=%d\n", duty);
   digitalWrite(RPWM_GPIO, HIGH);
   digitalWrite(LPWM_GPIO, LOW);
   ledcWrite(LEDC_CHANNEL_0, duty);
   motorRunning = true;
+  currentDirection = MOTOR_FORWARD;
   motorStartMillis = millis();
+  publishStatus(); // Publish immediately
 }
 
 void motor_backward(uint32_t duty) {
+  Serial.printf("[MOTOR] BACKWARD duty=%d\n", duty);
   digitalWrite(RPWM_GPIO, LOW);
   digitalWrite(LPWM_GPIO, HIGH);
   ledcWrite(LEDC_CHANNEL_0, duty);
   motorRunning = true;
+  currentDirection = MOTOR_BACKWARD;
   motorStartMillis = millis();
+  publishStatus(); // Publish immediately
 }
 
 void motor_stop() {
+  Serial.println("[MOTOR] STOP");
   digitalWrite(RPWM_GPIO, LOW);
   digitalWrite(LPWM_GPIO, LOW);
   ledcWrite(LEDC_CHANNEL_0, 0);
   motorRunning = false;
+  currentDirection = MOTOR_STOPPED;
+  publishStatus(); // Publish immediately
 }
 
 // Temperature sensor code removed
@@ -358,14 +399,20 @@ void loop() {
       motor_stop();
       reverseEndMillis = 0;
     }
+    
+    // Safety timeout for AUTO mode
+    if (motorRunning && (millis() - motorStartMillis > MOTOR_MAX_RUN_MS)) {
+      Serial.println("[AUTO] Motor safety timeout reached -> stopping motor");
+      motor_stop();
+    }
   }
-
-  // Safety timeout (applies in any mode)
-  if (motorRunning && (millis() - motorStartMillis > MOTOR_MAX_RUN_MS)) {
-    Serial.println("Motor safety timeout reached -> stopping motor");
+  
+  // MANUAL mode: Only respond to MQTT commands (handled in mqttCallback)
+  // Safety timeout for MANUAL mode
+  if (!autoMode && motorRunning && (millis() - motorStartMillis > MOTOR_MAX_RUN_MS)) {
+    Serial.println("[MANUAL] Motor safety timeout reached -> stopping motor");
     motor_stop();
   }
-
 
   // MQTT client loop and reconnect
   if (WiFi.status() == WL_CONNECTED) {

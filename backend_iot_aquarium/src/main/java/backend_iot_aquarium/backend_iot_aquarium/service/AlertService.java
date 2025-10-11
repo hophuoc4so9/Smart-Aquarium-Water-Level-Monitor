@@ -2,6 +2,7 @@ package backend_iot_aquarium.backend_iot_aquarium.service;
 
 import backend_iot_aquarium.backend_iot_aquarium.model.Telemetry;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -15,7 +16,7 @@ public class AlertService {
 
     private final MqttService mqttService;
 
-    public AlertService(MqttService mqttService) {
+    public AlertService(@Lazy MqttService mqttService) {
         this.mqttService = mqttService;
     }
 

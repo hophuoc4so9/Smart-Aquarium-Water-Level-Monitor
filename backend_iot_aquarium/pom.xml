@@ -55,6 +55,12 @@
 			<version>1.2.5</version>
 		</dependency>
 
+		<!-- WebSocket support for real-time streaming -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-websocket</artifactId>
+		</dependency>
+
 		<!-- Jackson (provided by spring-boot-starter-web normally) -->
 
 		<dependency>

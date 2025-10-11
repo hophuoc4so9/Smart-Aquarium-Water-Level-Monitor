@@ -3,6 +3,7 @@ import SensorCard from "./SensorCard";
 import WaterLevelGauge from "./WaterLevelGauge";
 import HistoryChart from "./HistoryChart";
 import ControlButtons from "./ControlButtons";
+import ModeControl from "./ModeControl";
 import Toast from "./Toast";
 import SettingsModal from "./SettingsModal";
 import SockJS from "sockjs-client/dist/sockjs.min.js";
@@ -10,15 +11,18 @@ import { Client } from "@stomp/stompjs";
 import AlertsPanel from "./AlertsPanel";
 
 const initial = {
-  waterLevel: 65,
-  ph: 7.2,
-  temp: 26.5,
+  waterLevel: 50,
+  temp: 25.0,
+  floatHigh: false,
+  floatLow: false,
 };
 
 export default function Dashboard() {
   const [data, setData] = useState(initial);
   const [toast, setToast] = useState("");
   const [pumpOn, setPumpOn] = useState(false);
+  const [mode, setMode] = useState("AUTO");
+  const [motorDirection, setMotorDirection] = useState("STOP"); // NEW: track motor direction
   const [alerts, setAlerts] = useState([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [thresholds, setThresholds] = useState(() => {
@@ -34,7 +38,6 @@ export default function Dashboard() {
     return {
       labels,
       water: Array.from({ length: 30 }, () => initial.waterLevel),
-      ph: Array.from({ length: 30 }, () => initial.ph),
       temp: Array.from({ length: 30 }, () => initial.temp),
     };
   });
@@ -42,70 +45,111 @@ export default function Dashboard() {
   const stompClientRef = useRef(null);
   const [connected, setConnected] = useState(false);
   const mockIntervalRef = useRef(null);
+  const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
+
+  // Fetch latest status from backend on mount
+  useEffect(() => {
+    async function fetchLatest() {
+      try {
+        const res = await fetch(`${API_BASE}/api/control/status/latest`);
+        if (res.ok) {
+          const telemetry = await res.json();
+          console.log("Latest telemetry:", telemetry);
+          updateDataFromTelemetry(telemetry);
+        }
+      } catch (e) {
+        console.error("Failed to fetch latest status:", e);
+      }
+    }
+    fetchLatest();
+  }, []);
+
+  function updateDataFromTelemetry(payload) {
+    // Map ESP32 telemetry fields to UI state
+    const newData = { ...data };
+    
+    if (payload.temperature !== undefined && payload.temperature !== null) {
+      newData.temp = parseFloat(payload.temperature);
+    }
+    
+    if (payload.floatHigh !== undefined) {
+      newData.floatHigh = payload.floatHigh === true || payload.floatHigh === "true";
+    }
+    
+    if (payload.floatLow !== undefined) {
+      newData.floatLow = payload.floatLow === true || payload.floatLow === "true";
+    }
+    
+    // Calculate water level percentage from float switches
+    // floatHigh=true -> 100%, floatLow=false -> 0%, floatLow=true -> 50%
+    if (newData.floatHigh) {
+      newData.waterLevel = 95;
+    } else if (newData.floatLow) {
+      newData.waterLevel = 50;
+    } else {
+      newData.waterLevel = 15;
+    }
+    
+    if (payload.motorRunning !== undefined) {
+      const isRunning = payload.motorRunning === true || payload.motorRunning === "true";
+      setPumpOn(isRunning);
+    }
+    
+    // NEW: Update motor direction from ESP32
+    if (payload.direction !== undefined) {
+      setMotorDirection(payload.direction);
+      console.log("[Dashboard] Motor direction:", payload.direction);
+    }
+    
+    if (payload.mode !== undefined) {
+      setMode(payload.mode);
+    }
+    
+    setData(newData);
+  }
 
   useEffect(() => {
-    // Start mock interval initially. If websocket connects, we'll clear it.
-    mockIntervalRef.current = setInterval(() => {
-      setData((prev) => ({
-        waterLevel: Math.max(
-          0,
-          Math.min(100, prev.waterLevel + (Math.random() * 6 - 3))
-        ),
-        ph: +Math.max(
-          6,
-          Math.min(9, prev.ph + (Math.random() * 0.2 - 0.1))
-        ).toFixed(2),
-        temp: +Math.max(
-          15,
-          Math.min(35, prev.temp + (Math.random() * 0.6 - 0.3))
-        ).toFixed(1),
-      }));
-    }, 2000);
-
     // Setup STOMP client and connect to backend WebSocket
-    const wsUrl = window.location.origin.replace(/^http/, "ws") + "/ws";
+    const wsUrl = `${API_BASE.replace(/^http/, "ws")}/ws`;
+    console.log("Connecting to WebSocket:", wsUrl);
+    
     const client = new Client({
       webSocketFactory: () => new SockJS(wsUrl),
       debug: function (str) {
-        /*console.log(str)*/
+        console.log("STOMP:", str);
       },
       onConnect: (frame) => {
+        console.log("WebSocket connected!");
         setConnected(true);
-        // stop mock data
-        if (mockIntervalRef.current) {
-          clearInterval(mockIntervalRef.current);
-          mockIntervalRef.current = null;
-        }
+        
         client.subscribe("/topic/stream", (msg) => {
           try {
             const body = JSON.parse(msg.body);
-            // message shape: { topic, data }
+            console.log("WebSocket message:", body);
+            
             if (body && body.data) {
-              const d = body.data;
-              // if device telemetry, map fields
-              // accept either object or JSON string
-              const payload = typeof d === "string" ? JSON.parse(d) : d;
-              // update UI with payload (assume fields waterLevel, ph, temp)
-              setData((prev) => ({
-                waterLevel: payload.waterLevel ?? prev.waterLevel,
-                ph: payload.ph ?? prev.ph,
-                temp: payload.temp ?? prev.temp,
-              }));
+              const payload = typeof body.data === "string" ? JSON.parse(body.data) : body.data;
+              updateDataFromTelemetry(payload);
             }
           } catch (e) {
             console.error("Invalid WS message", e);
           }
         });
       },
-      onStompError: (frame) => console.error("STOMP error", frame),
+      onStompError: (frame) => {
+        console.error("STOMP error", frame);
+        setConnected(false);
+      },
+      onDisconnect: () => {
+        console.log("WebSocket disconnected");
+        setConnected(false);
+      },
     });
+    
     stompClientRef.current = client;
     client.activate();
 
     return () => {
-      if (mockIntervalRef.current) {
-        clearInterval(mockIntervalRef.current);
-      }
       if (client) {
         client.deactivate();
       }
@@ -119,7 +163,6 @@ export default function Dashboard() {
       return {
         labels: [...h.labels.slice(1), new Date().toLocaleTimeString()],
         water: push(h.water, data.waterLevel),
-        ph: push(h.ph, data.ph),
         temp: push(h.temp, data.temp),
       };
     });
@@ -129,8 +172,6 @@ export default function Dashboard() {
   const TH = {
     waterLow: 20,
     waterHigh: 85,
-    phLow: 6.8,
-    phHigh: 8.0,
     tempLow: 18,
     tempHigh: 30,
     ...thresholds,
@@ -141,12 +182,6 @@ export default function Dashboard() {
       : data.waterLevel >= TH.waterHigh
       ? "Water level HIGH"
       : "";
-  const phAlert =
-    data.ph < TH.phLow
-      ? "pH too LOW"
-      : data.ph > TH.phHigh
-      ? "pH too HIGH"
-      : "";
   const tempAlert =
     data.temp < TH.tempLow
       ? "Temperature too LOW"
@@ -155,7 +190,7 @@ export default function Dashboard() {
       : "";
 
   useEffect(() => {
-    const messages = [waterAlert, phAlert, tempAlert].filter(Boolean);
+    const messages = [waterAlert, tempAlert].filter(Boolean);
     if (messages.length > 0) {
       const msg = messages.join(" • ");
       setToast(msg);
@@ -166,19 +201,23 @@ export default function Dashboard() {
       const t = setTimeout(() => setToast(""), 6000);
       return () => clearTimeout(t);
     }
-  }, [waterAlert, phAlert, tempAlert]);
+  }, [waterAlert, tempAlert]);
 
   function handlePumpToggle(next) {
     setPumpOn(next);
     setToast(next ? "Pump started" : "Pump stopped");
     setTimeout(() => setToast(""), 3000);
-    // TODO: call backend API to control pump
   }
 
   function handleRefill() {
-    setToast("Refill requested (mock)");
+    setToast("Refill requested");
     setTimeout(() => setToast(""), 3000);
-    // TODO: call backend API to trigger refill routine
+  }
+
+  function handleModeChange(newMode) {
+    setMode(newMode);
+    setToast(`Mode changed to ${newMode}`);
+    setTimeout(() => setToast(""), 3000);
   }
 
   function handleSaveThresholds(vals) {
@@ -188,13 +227,40 @@ export default function Dashboard() {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-      <div className="lg:col-span-2">
+      <div className="lg:col-span-2 space-y-6">
+        {/* Mode Control */}
+        <ModeControl currentMode={mode} onModeChange={handleModeChange} />
+        
+        {/* Water Level Display */}
         <div className="bg-white rounded-xl shadow p-6">
           <h2 className="text-xl font-medium mb-4">Water Level</h2>
-          <WaterLevelGauge value={data.waterLevel} />
+          <WaterLevelGauge 
+            value={data.waterLevel}
+            floatHigh={data.floatHigh}
+            floatLow={data.floatLow}
+          />
+          
+          {/* Float Switch Status */}
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            <div className={`p-3 rounded-lg ${data.floatHigh ? 'bg-blue-100' : 'bg-gray-100'}`}>
+              <div className="text-sm font-medium text-gray-700">Float HIGH</div>
+              <div className={`text-lg font-bold ${data.floatHigh ? 'text-blue-600' : 'text-gray-400'}`}>
+                {data.floatHigh ? "🌊 FULL" : "○ Open"}
+              </div>
+            </div>
+            <div className={`p-3 rounded-lg ${data.floatLow ? 'bg-green-100' : 'bg-red-100'}`}>
+              <div className="text-sm font-medium text-gray-700">Float LOW</div>
+              <div className={`text-lg font-bold ${data.floatLow ? 'text-green-600' : 'text-red-600'}`}>
+                {data.floatLow ? "✓ OK" : "⚠ LOW"}
+              </div>
+            </div>
+          </div>
+          
           <div className="mt-4 flex items-center justify-between">
             <div className="text-sm text-slate-500">
               Last updated: {new Date().toLocaleTimeString()}
+              {connected && <span className="ml-2 text-green-600">● Connected</span>}
+              {!connected && <span className="ml-2 text-red-600">● Disconnected</span>}
             </div>
             <div>
               <button
@@ -205,12 +271,24 @@ export default function Dashboard() {
               </button>
             </div>
           </div>
-          <ControlButtons
-            onPumpToggle={handlePumpToggle}
-            pumpOn={pumpOn}
-            onRefill={handleRefill}
-          />
+          
+          {/* Control Buttons - only enabled in MANUAL mode */}
+          {mode === "MANUAL" && (
+            <ControlButtons
+              onPumpToggle={handlePumpToggle}
+              pumpOn={pumpOn}
+              onRefill={handleRefill}
+              motorDirection={motorDirection}
+            />
+          )}
+          {mode === "AUTO" && (
+            <div className="mt-4 p-3 bg-blue-50 rounded-lg text-sm text-blue-700">
+              ⚙️ Pump is controlled automatically based on water level
+            </div>
+          )}
         </div>
+        
+        {/* History Chart */}
         <div className="mt-6">
           <HistoryChart
             title="Recent sensor values"
@@ -221,7 +299,6 @@ export default function Dashboard() {
                 data: history.water,
                 color: "rgba(14,165,233,0.9)",
               },
-              { label: "pH", data: history.ph, color: "rgba(34,197,94,0.9)" },
               {
                 label: "Temp °C",
                 data: history.temp,
@@ -234,17 +311,6 @@ export default function Dashboard() {
 
       <div className="space-y-6">
         <SensorCard
-          title="pH Level"
-          value={data.ph}
-          unit="pH"
-          ranges={[
-            { label: "Acidic", max: 6.9, color: "bg-rose-100" },
-            { label: "Normal", max: 7.8, color: "bg-emerald-100" },
-            { label: "Alkaline", max: 14, color: "bg-amber-100" },
-          ]}
-          alert={phAlert}
-        />
-        <SensorCard
           title="Temperature"
           value={data.temp}
           unit="°C"
@@ -255,10 +321,40 @@ export default function Dashboard() {
           ]}
           alert={tempAlert}
         />
-      </div>
-      <div className="mt-4">
+        
+        {/* Pump Status Card */}
+        <div className="bg-white rounded-xl shadow p-6">
+          <h2 className="text-xl font-medium mb-4">Pump Status</h2>
+          <div className={`p-4 rounded-lg text-center ${
+            motorDirection === 'FORWARD' ? 'bg-green-100' : 
+            motorDirection === 'BACKWARD' ? 'bg-orange-100' : 
+            'bg-gray-100'
+          }`}>
+            <div className="text-3xl mb-2">
+              {motorDirection === 'FORWARD' ? "⬆️" : 
+               motorDirection === 'BACKWARD' ? "⬇️" : 
+               "○"}
+            </div>
+            <div className={`text-lg font-bold ${
+              motorDirection === 'FORWARD' ? 'text-green-600' : 
+              motorDirection === 'BACKWARD' ? 'text-orange-600' : 
+              'text-gray-400'
+            }`}>
+              {motorDirection === 'FORWARD' ? "PUMPING UP" : 
+               motorDirection === 'BACKWARD' ? "DRAINING" : 
+               "STOPPED"}
+            </div>
+            {motorDirection !== 'STOPPED' && (
+              <div className="text-xs text-gray-600 mt-1">
+                Direction: {motorDirection}
+              </div>
+            )}
+          </div>
+        </div>
+        
         <AlertsPanel alerts={alerts} />
       </div>
+      
       <Toast
         message={toast}
         type={

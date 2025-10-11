@@ -23,6 +23,7 @@ public class Telemetry {
     private Boolean motorRunning;
     private Integer duty;
     private String mode;
+    private String direction; // FORWARD, BACKWARD, STOPPED
     private Long uptimeMs;
 
     @Lob
@@ -54,6 +55,8 @@ public class Telemetry {
     public void setDuty(Integer duty) { this.duty = duty; }
     public String getMode() { return mode; }
     public void setMode(String mode) { this.mode = mode; }
+    public String getDirection() { return direction; }
+    public void setDirection(String direction) { this.direction = direction; }
     public Long getUptimeMs() { return uptimeMs; }
     public void setUptimeMs(Long uptimeMs) { this.uptimeMs = uptimeMs; }
     public String getRawPayload() { return rawPayload; }

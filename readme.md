@@ -29,9 +29,11 @@ cd backend_iot_aquarium
 # Chạy Mosquitto MQTT Broker
 docker-compose up -d
 
-mvn clean install
-java -jar target/backend_iot_aquarium-0.0.1-SNAPSHOT.jar
-```
+
+.\mvnw.cmd  clean install
+
+
+.\mvnw.cmd  spring-boot:run
 
 Backend sẽ chạy tại: `http://localhost:8080`
 
