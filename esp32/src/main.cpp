@@ -16,7 +16,7 @@
 // DS18B20 data pin
 #define ONE_WIRE_BUS 4
 
-const char* ssid = "HO TUONG VSIP";
+const char* ssid = "Pz";
 const char* password = "111222333";
 
 // Biến lưu dữ liệu hiện tại
@@ -53,7 +53,7 @@ bool autoMode = false; // true = automatic, false = manual
 
 // fallback values
 #ifndef MQTT_SERVER_IP
-const char* mqtt_server = "192.168.2.12";
+const char* mqtt_server = "10.30.233.17";
 #else
 const char* mqtt_server = MQTT_SERVER_IP;
 #endif

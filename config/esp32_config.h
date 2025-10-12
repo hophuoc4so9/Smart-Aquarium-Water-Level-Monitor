@@ -4,11 +4,11 @@
 #define ESP32_CONFIG_H
 
 // MQTT
-#define MQTT_SERVER_IP "192.168.2.12"
+#define MQTT_SERVER_IP "10.30.233.17"
 #define MQTT_SERVER_PORT 1883
 
 // Backend API base (optional, for firmware to call backend)
-#define BACKEND_API_BASE "http://192.168.2.12:8080"
+#define BACKEND_API_BASE "http://10.30.233.17:8080"
 
 // Default topics
 #define MQTT_TOPIC_CMD "aquarium/pump/cmd"
